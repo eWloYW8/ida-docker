@@ -1,0 +1,134 @@
+name: Build IDA Pro image
+
+# Build one image per architecture on a native runner and publish both to GHCR.
+# The final job combines the per-architecture images into a multi-arch tag.
+on:
+  push:
+    tags:
+      - '**'
+  workflow_dispatch:
+
+concurrency:
+  group: ida-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: build-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      # Keep the per-architecture tags as plain image manifests so the final
+      # imagetools create step produces a clean multi-arch index.
+      BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            # x86_64 hosted runner
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            # Native arm64 hosted runner (available in public repos, and in
+            # private repos since the 2026 arm64 standard-runner rollout).
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Compute image names
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo=$(printf '%s' "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
+          # Docker tags cannot contain '/' or other punctuation; keep it safe.
+          tag=$(printf '%s' "${GITHUB_REF_NAME}" \
+            | sed -e 's#[^A-Za-z0-9_.-]#-#g' -e 's#^[.-]#_#')
+          tag=${tag:0:120}
+          test -n "$tag"
+          {
+            echo "IMAGE_REPO=$repo"
+            echo "IMAGE_TAG=$tag"
+            echo "IMAGE=$repo:$tag-${{ matrix.arch }}"
+          } >> "$GITHUB_ENV"
+          printf 'repo=%s tag=%s image=%s\n' "$repo" "$tag" "$repo:$tag-${{ matrix.arch }}"
+
+      - name: Install aria2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends aria2
+
+      # The torrent is ~5.4 GiB in total, but download.py only fetches the
+      # selected installer + license.  Cache them per architecture so the next
+      # tag build does not re-download ~700 MB.
+      - name: Cache IDA media
+        uses: actions/cache@v4
+        with:
+          path: ida95
+          key: ida95-${{ matrix.arch }}-${{ hashFiles('ida95.torrent') }}
+
+      # Requires outbound BitTorrent connectivity. If the hosted runner's
+      # network policy blocks it, use a self-hosted runner or pre-populate
+      # ida95/ (for example from an actions/cache entry).
+      - name: Download IDA media
+        run: python3 download.py --arch "${{ matrix.arch }}"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and smoke-test
+        run: |
+          chmod +x build.sh
+          ./build.sh \
+            --platform "${{ matrix.platform }}" \
+            --image "$IMAGE" \
+            --progress plain
+
+      - name: Push per-architecture image
+        run: docker push "$IMAGE"
+
+
+  manifest:
+    name: merge multi-arch manifest
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Compute image names
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo=$(printf '%s' "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
+          tag=$(printf '%s' "${GITHUB_REF_NAME}" \
+            | sed -e 's#[^A-Za-z0-9_.-]#-#g' -e 's#^[.-]#_#')
+          tag=${tag:0:120}
+          test -n "$tag"
+          {
+            echo "IMAGE_REPO=$repo"
+            echo "IMAGE_TAG=$tag"
+          } >> "$GITHUB_ENV"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create multi-arch tag
+        run: |
+          docker buildx imagetools create \
+            --tag "${IMAGE_REPO}:${IMAGE_TAG}" \
+            "${IMAGE_REPO}:${IMAGE_TAG}-amd64" \
+            "${IMAGE_REPO}:${IMAGE_TAG}-arm64"
+          docker buildx imagetools inspect "${IMAGE_REPO}:${IMAGE_TAG}"

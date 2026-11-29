@@ -1,0 +1,13 @@
+.buildx/
+.build-context.*/
+.tmp/
+.test-work/
+.probe/
+.arm64-work/
+.arm64-build-context/
+.ssh_known_hosts
+.ssh-cm-*
+.ssh_probe
+build.log
+ida95/
+.download-test/
